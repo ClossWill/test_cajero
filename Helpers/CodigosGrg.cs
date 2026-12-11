@@ -16,6 +16,13 @@ internal static class CodigosGrg
         return string.IsNullOrWhiteSpace(e.Solucion) ? e.Descripcion : $"{e.Descripcion} -> {e.Solucion}";
     }
 
+    /// <summary>
+    /// true si la solución del SDK para ese código es «Initial the unit»: el módulo quedó en falla y rechaza todo
+    /// comando que no sea el reinicio (lo que siga devuelve 25503).
+    /// </summary>
+    public static bool RequiereInicializar(int logicCode) =>
+        Tabla.Value.TryGetValue(logicCode, out var e) && e.Solucion.Trim().Equals("Initial the unit", StringComparison.OrdinalIgnoreCase);
+
     private static Dictionary<int, (string, string)> Cargar()
     {
         var tabla = new Dictionary<int, (string, string)>();

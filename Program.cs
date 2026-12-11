@@ -29,6 +29,7 @@ var categorias = new (string Nombre, (string Clave, string Texto, Action Accion)
         ("24", "Dispensar dólares USD",   () => HardwareTests.Test_DispensarBilletes(PedirPedidoDispensa("USD"))),
         ("38", "[Experimental] Dispensar pesos MXN; si falta, recoger a los RC (RETRACT_POS_RC) y no al AC", () => HardwareTests.Test_DispensarBilletesRetractoARc(PedirPedidoDispensa("MXN"))),
         ("39", "[Experimental] Dispensar dólares USD; si falta, recoger a los RC (RETRACT_POS_RC) y no al AC", () => HardwareTests.Test_DispensarBilletesRetractoARc(PedirPedidoDispensa("USD"))),
+        ("40", "[Diagnóstico] Dispensar orden MIXTA (USD + MXN en una sola llamada, como la compra de USD con cambio)", () => HardwareTests.Test_DispensarBilletesMixto(PedirPedidoMixto())),
         ("20", "Abrir shutter (control manual)",    HardwareTests.Test_AbrirShutter),
         ("21", "Cerrar shutter (control manual)",   HardwareTests.Test_CerrarShutter),
         ("22", "Estado de casetes (presencia/status, solo lectura)", HardwareTests.Test_ConsultarEstadoCasetes),
@@ -141,6 +142,21 @@ static string PedirTexto(string pregunta, string porDefecto)
 
 // Arma una orden de dispensa de uno o varios casetes (ej. 500+200+100 MXN juntos) antes de mandarla como una
 // sola llamada atómica a iDispenseEx.
+static (string Moneda, int Denominacion, int Cantidad)[] PedirPedidoMixto()
+{
+    var pedido = new List<(string Moneda, int Denominacion, int Cantidad)>();
+    do
+    {
+        var moneda = Consola.Confirmar("¿Renglón en USD? (N = MXN)") ? "USD" : "MXN";
+        var denominacion = moneda == "USD"
+            ? PedirEntero("Denominación en USD (20)", 20)
+            : PedirEntero("Denominación en MXN (500/200/100)", 100);
+        var cantidad = PedirEntero("Cantidad de billetes de esa denominación", 1);
+        pedido.Add((moneda, denominacion, cantidad));
+    } while (Consola.Confirmar("¿Agregar otro renglón a la misma orden?"));
+    return pedido.ToArray();
+}
+
 static (string Moneda, int Denominacion, int Cantidad)[] PedirPedidoDispensa(string moneda)
 {
     var pedido = new List<(string Moneda, int Denominacion, int Cantidad)>();

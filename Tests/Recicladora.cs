@@ -104,6 +104,7 @@ public static partial class HardwareTests
             { Paso("FIN: el shutter no cerró"); r.Finalizar(); return; }
 
             int totalContado = 0, totalRechazado = 0;
+            var pideInicializar = false;
             for (var lote = 1; lote <= Crm.MaxLotesDeposito; lote++)
             {
                 var conteo = Native.Cero<tCRM9250N_CashCount>();
@@ -114,7 +115,11 @@ public static partial class HardwareTests
                 Paso($"iCashCount: contar lote {lote}");
                 var rc = CRM9250N.iCashCount(_crm, pConteo, pStatus);
                 var logica = Native.Leer<tDevReturn>(pStatus).iLogicCode;
-                if (!CrmOk(r, $"iCashCount lote {lote}", rc, pStatus)) break;
+                if (!CrmOk(r, $"iCashCount lote {lote}", rc, pStatus))
+                {
+                    pideInicializar = CodigosGrg.RequiereInicializar(logica);
+                    break;
+                }
 
                 var res = Native.Leer<tCRM9250N_CashCount>(pConteo);
                 totalContado += res.iTotalCount;
@@ -145,6 +150,13 @@ public static partial class HardwareTests
                 break;
             }
 
+            if (pideInicializar)
+            {
+                DevolverTrasReinicio(r);
+                Paso("FIN del flujo de depósito");
+                r.Finalizar(); return;
+            }
+
             if (totalContado > 0)
             {
                 Paso($"¿Confirmar depósito? SÍ ({totalContado} billete(s) en NE) -> iStoreMoneyEx");
@@ -156,8 +168,16 @@ public static partial class HardwareTests
                 var pStore = s.Entrada(store);
                 var storeOk = CrmOk(r, $"iStoreMoneyEx: depósito de {totalContado} billete(s)", CRM9250N.iStoreMoneyEx(_crm, pStore, pStatus), pStatus);
                 if (storeOk) ImprimirDestinoDeposito(Native.Leer<tCRM9250N_StoreMoneyEx>(pStore));
-                r.Criterio("Depósito realizado (se contó al menos 1 billete)", true,
-                    $"contados={totalContado} rechazados={totalRechazado}");
+                r.Criterio("Depósito guardado en los casetes (iStoreMoneyEx)", storeOk,
+                    $"contados={totalContado} rechazados={totalRechazado}" +
+                    (storeOk ? "" : " — NO se guardó: los billetes contados siguen en NE"));
+
+                if (!storeOk && CodigosGrg.RequiereInicializar(Native.Leer<tDevReturn>(pStatus).iLogicCode))
+                {
+                    DevolverTrasReinicio(r);
+                    Paso("FIN del flujo de depósito");
+                    r.Finalizar(); return;
+                }
 
                 // Los rechazados regresan a la ranura: se abre el shutter para devolverlos y se recogen si nadie los toma.
                 if (LeerEstadoDispositivo() is { byNfHasNotes: not 0 } or { byShutterAreaHasNotes: not 0 })
@@ -288,7 +308,7 @@ public static partial class HardwareTests
                 r.Finalizar(); return;
             }
 
-            if (pedido.Select(p => p.Moneda.ToUpperInvariant()).Distinct().Count() > 1)
+            if (!_permitirMonedasMixtas && pedido.Select(p => p.Moneda.ToUpperInvariant()).Distinct().Count() > 1)
             {
                 r.Criterio("Todo el pedido es de una sola moneda (no se mezclan MXN y USD en una orden)", false,
                     string.Join(", ", pedido.Select(p => $"{p.Moneda} {p.Denominacion}")));
@@ -398,6 +418,7 @@ public static partial class HardwareTests
             }
             else
             {
+                ImprimirResultadoTrasFalla(pDisp);
                 // Con la dispensa fallida no se abre el shutter (antes se abría vacío): se intenta recuperar la máquina.
                 if (!RecuperarTrasFalla(r))
                     Paso($"No volvió a la normalidad tras {Crm.IntentosRecuperacion} reinicio(s) -> MANTENIMIENTO FUERA DE LÍNEA " +
@@ -409,6 +430,43 @@ public static partial class HardwareTests
         }
         catch (Exception ex) { r.Criterio("Ejecución sin excepciones", false, ex.Message); }
         r.Finalizar();
+    }
+
+    // true SOLO durante Test_DispensarBilletesMixto: levanta la restricción de una sola moneda por orden.
+    private static bool _permitirMonedasMixtas;
+
+    /// <summary>
+    /// Prueba de diagnóstico: igual que <see cref="Test_DispensarBilletes"/>, pero permite mezclar monedas (p. ej. USD 20 en RC1 y MXN 100 en RC2)
+    /// en una misma llamada a iDispenseEx, como hace el Agente al entregar una compra de dólares con cambio en pesos.
+    /// Receta: pedir 1xUSD20 + 1xMXN100. Si aquí falla con 26825 y al pedir cada moneda por separado (opciones 3 y 24) no, el problema es
+    /// mezclar monedas en una orden. No modifica hardware.json ni el flujo de las demás opciones.
+    /// </summary>
+    public static void Test_DispensarBilletesMixto(params (string Moneda, int Denominacion, int Cantidad)[] pedido)
+    {
+        _permitirMonedasMixtas = true;
+        try
+        {
+            Consola.Aviso("  >> PRUEBA DE ORDEN MIXTA: se mezclan monedas en una sola llamada a iDispenseEx (como la compra de USD con cambio en MXN).");
+            Test_DispensarBilletes(pedido);
+        }
+        finally { _permitirMonedasMixtas = false; }
+    }
+
+    // Tras una dispensa fallida: lo que el SDK haya dejado en la estructura (el PDF no dice si la rellena con error). Solo lectura.
+    private static void ImprimirResultadoTrasFalla(IntPtr pDisp)
+    {
+        try
+        {
+            var res = Native.Leer<tCRM9250N_DispenseInfoEx>(pDisp);
+            string Lista(int[] a) => string.Join(", ", a.Select((v, i) => (v, i)).Where(x => x.v != 0).Select(x => $"RC{x.i + 1}={x.v}"));
+            var u = res.sInOutUnitsInfo;
+            Consola.Info($"        [Tras la falla] iTotalCount={res.iTotalCount} dispensados por RC: [{Lista(res.aiDispensedInfo)}] " +
+                         $"rechazados por RC: [{Lista(res.aiRejectInfo)}]");
+            Consola.Info($"        [Tras la falla] entradas/salidas: RC [{Lista(u.aiRcInOutNum)}] AC1={u.iAcInOutNum[0]} AC2={u.iAcInOutNum[1]} " +
+                         $"LRB={u.iLrbInOutNum} ATC={u.iAtcInOutNum} NE={u.iNeInOutNum} NF={u.iNfInOutNum}");
+            Evento($"Tras la falla: rechazados={res.aiRejectInfo.Sum()} AC1={u.iAcInOutNum[0]} AC2={u.iAcInOutNum[1]} NF={u.iNfInOutNum}");
+        }
+        catch (Exception ex) { Consola.Aviso($"        [Tras la falla] No se pudo leer la estructura: {ex.Message}"); }
     }
 
     // Destino de iRetractEx que se usa SOLO durante Test_DispensarBilletesRetractoARc (null = el de hardware.json, flujo de siempre).
@@ -945,6 +1003,43 @@ public static partial class HardwareTests
                           "puede requerir intervención de un técnico (atasco, casete o sensor).");
         }
         return false;
+    }
+
+    // El módulo quedó pidiendo «Initial the unit» (25503 y afines) y rechaza todo salvo el reinicio: iCancelDepositEx e
+    // iRetractEx fallarían igual. Como el Agente (ReturnCashAfterInit): iPowerOnInitEx, que manda a la ranura lo que haya
+    // quedado en el canal, y se devuelve por el shutter (si algo quedó en NE, antes iCancelDepositEx).
+    private static void DevolverTrasReinicio(Reporte r)
+    {
+        _reinicioMecanicoHecho = false;
+        Paso("El módulo pide inicializarse -> iPowerOnInitEx (reinicio mecánico) y devolver lo que haya quedado");
+        if (!ReiniciarMecanicamenteRecicladora(r))
+        {
+            Consola.Aviso("        El reinicio mecánico falló: el efectivo sigue dentro. Repetir la opción 11 o llamar a un técnico.");
+            return;
+        }
+
+        using var s = new NativeScope();
+        var pStatus = s.Salida<tDevReturn>();
+        var d = LeerEstadoDispositivo();
+        Consola.Info($"        Estado tras el reinicio: billetes en NF={d?.byNfHasNotes} en NE={d?.byNeHasNotes} en shutter={d?.byShutterAreaHasNotes}");
+        if (d is { byNeHasNotes: not 0 })
+        {
+            Paso("¿Quedan billetes en NE? SÍ -> iCancelDepositEx para pasarlos a la ranura");
+            CrmOk(r, "iCancelDepositEx", CRM9250N.iCancelDepositEx(_crm, s.Entrada(Native.Cero<tCRM9250N_CancelDepositEx>()), pStatus), pStatus);
+            d = LeerEstadoDispositivo();
+        }
+        if (d is { byNfHasNotes: not 0 } or { byShutterAreaHasNotes: not 0 })
+        {
+            Paso("Billetes en la ranura -> iOpenShutter para devolverlos");
+            if (CrmOk(r, "iOpenShutter (devolver tras reinicio)", CRM9250N.iOpenShutter(_crm, pStatus), pStatus))
+                EsperarRetiroDeBilletes(r);
+            CerrarYRecogerRemanentes(r);
+        }
+        else
+        {
+            r.Criterio("Efectivo localizado tras el reinicio", false,
+                "No se ven billetes en la ranura ni en NE: revisar el conteo de los casetes (opción de consulta) antes de seguir.");
+        }
     }
 
     // Cierre común del flujo: iCloseShutter -> iGetDevStatusEx -> iRetractEx (NF y/o NE) si quedaron billetes.
