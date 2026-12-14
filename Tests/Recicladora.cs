@@ -63,7 +63,7 @@ public static partial class HardwareTests
 
             Paso("INICIO del flujo de depósito de GRG");
             Paso($"Modo de validación de billetes: {Crm.ModoValidacionBilletes} ({NombreModoValidacion(Crm.ModoValidacionBilletes)}), " +
-                 $"límite por conteo: {Crm.LimiteDeposito} billete(s)");
+                 $"límite del NE por depósito: {(Crm.LimiteDeposito > 0 ? Crm.LimiteDeposito + " billete(s)" : "el del INI (DEPOSITLIMIT)")}");
             var noAceptadas = DenominacionesDeOtrasMonedas(moneda);
             if (moneda is not null)
                 Paso($"Depósito solo de {moneda}: awUnacceptableDenom excluye {noAceptadas.Count} código(s) de otras monedas");
@@ -136,14 +136,17 @@ public static partial class HardwareTests
                 // "Continue count?": solo si el conteo se cortó por el límite y aún hay billetes en la ranura.
                 var d = LeerEstadoDispositivo();
                 var quedanEnRanura = d is { byNfHasNotes: not 0 } || d is { byShutterAreaHasNotes: not 0 };
-                var cortePorLimite = logica == 25120 || res.iTotalCount >= Crm.LimiteDeposito;
+                // 25161 = "Number of notes in escrow reaches limit". Con LimiteDeposito <= 0 manda el INI (DEPOSITLIMIT), así que no se compara contra 0.
+                var cortePorLimite = logica is 25120 or 25161 || (Crm.LimiteDeposito > 0 && res.iTotalCount >= Crm.LimiteDeposito);
                 if (cortePorLimite && quedanEnRanura && lote < Crm.MaxLotesDeposito)
                 {
-                    Paso($"¿Continuar contando? SÍ: el lote {lote} llegó al límite ({Crm.LimiteDeposito}) y quedan billetes en la ranura");
+                    Paso($"¿Continuar contando? SÍ: el lote {lote} llegó al límite ({(Crm.LimiteDeposito > 0 ? Crm.LimiteDeposito.ToString() : "del INI")}) y quedan billetes en la ranura");
                     continue;
                 }
                 Paso(quedanEnRanura
-                    ? "¿Continuar contando? NO: en la ranura solo quedan billetes rechazados"
+                    ? (cortePorLimite
+                        ? $"¿Continuar contando? NO: el NE sigue en el límite ({(Crm.LimiteDeposito > 0 ? Crm.LimiteDeposito.ToString() : "del INI")}) y no admite más; lo que queda en la ranura son billetes sin procesar o rechazados"
+                        : "¿Continuar contando? NO: en la ranura solo quedan billetes rechazados")
                     : "¿Continuar contando? NO: la ranura quedó vacía");
                 if (cortePorLimite && quedanEnRanura)
                     Consola.Aviso($"        Se alcanzó el máximo de {Crm.MaxLotesDeposito} lote(s); lo que quede en la ranura se devuelve.");
@@ -1158,7 +1161,11 @@ public static partial class HardwareTests
         {
             var d = Marshal.PtrToStructure<tGRGNoteDetails>(pDetalles + i * tamDetalle);
             var o = Marshal.PtrToStructure<tGRGNoteOCRInfo>(pOcr + i * tamOcr);
-            Consola.Info($"          #{d.wNoteIndex}: denom={d.wDenomination} (0x{d.wDenomination:X4}) " +
+            string clase;
+            if (d.byValidation == 0 && d.sNoteGoDest.iType == 3) { clase = "ACEPTADO"; aceptados++; }
+            else if (d.byValidation == 255 && d.wDenomination != 0xFFFF) { clase = "SOBRANTE (tope del NE, vuelve a la ranura)"; sobrantes++; }
+            else { clase = "RECHAZADO"; rechazados++; }
+            Consola.Info($"          #{d.wNoteIndex}: {clase} denom={d.wDenomination} (0x{d.wDenomination:X4}) " +
                          $"validación={d.byValidation} (0=real) cara={d.byFaceWay} destino={d.sNoteGoDest.iType} " +
                          $"errInfo={Consola.Hex(o.abyInfoErrCode)} errRechazo={Consola.Hex(o.abyRejectErrCode)}");
         }
@@ -1204,3 +1211,9 @@ public static partial class HardwareTests
             }
     }
 }
+        // Clasificación observada en las bitácoras del 2026-12-11 (no es una tabla del SDK):
+        //  - ACEPTADO:  validación=0, destino=3 (NE).
+        //  - SOBRANTE:  validación=255, denominación reconocida, destino=2 (NF): el NE llegó a iDepositLimit y el billete volvió a la ranura sin leerse. No es un rechazo.
+        //  - RECHAZADO: denominación 0xFFFF / validación≠0,255 (p. ej. 233): el validador lo descartó.
+        int aceptados = 0, sobrantes = 0, rechazados = 0;
+        Consola.Info($"        Resumen del conteo: aceptados={aceptados} sobrantes por tope={sobrantes} rechazados reales={rechazados}");
