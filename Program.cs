@@ -30,6 +30,7 @@ var categorias = new (string Nombre, (string Clave, string Texto, Action Accion)
         ("38", "[Experimental] Dispensar pesos MXN; si falta, recoger a los RC (RETRACT_POS_RC) y no al AC", () => HardwareTests.Test_DispensarBilletesRetractoARc(PedirPedidoDispensa("MXN"))),
         ("39", "[Experimental] Dispensar dólares USD; si falta, recoger a los RC (RETRACT_POS_RC) y no al AC", () => HardwareTests.Test_DispensarBilletesRetractoARc(PedirPedidoDispensa("USD"))),
         ("40", "[Diagnóstico] Dispensar orden MIXTA (USD + MXN en una sola llamada, como la compra de USD con cambio)", () => HardwareTests.Test_DispensarBilletesMixto(PedirPedidoMixto())),
+        ("41", "[Diagnóstico] Dispensar en DOS TIEMPOS (una llamada a iDispenseEx por moneda y un solo shutter)", () => HardwareTests.Test_DispensarEnDosTiempos(PedirPedidoMixto())),
         ("20", "Abrir shutter (control manual)",    HardwareTests.Test_AbrirShutter),
         ("21", "Cerrar shutter (control manual)",   HardwareTests.Test_CerrarShutter),
         ("22", "Estado de casetes (presencia/status, solo lectura)", HardwareTests.Test_ConsultarEstadoCasetes),

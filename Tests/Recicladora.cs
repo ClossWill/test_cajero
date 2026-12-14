@@ -455,6 +455,163 @@ public static partial class HardwareTests
         finally { _permitirMonedasMixtas = false; }
     }
 
+    /// <summary>
+    /// Prueba de diagnóstico de la alternativa «dos tiempos»: una orden con dos monedas se parte en una llamada a iDispenseEx por moneda
+    /// (USD primero, luego MXN) y los billetes se presentan juntos con un solo iOpenShutter al final. Responde si la recicladora acepta una
+    /// segunda iDispenseEx mientras los billetes de la primera siguen en NF. Receta: pedir 1xUSD20 + 1xMXN100 y repetir con y sin
+    /// iPrepareNextTransaction entre las dos llamadas. No modifica hardware.json ni el flujo de las demás opciones.
+    /// </summary>
+    public static void Test_DispensarEnDosTiempos(params (string Moneda, int Denominacion, int Cantidad)[] pedido)
+    {
+        var resumen = string.Join(" + ", pedido.Select(p => $"{p.Cantidad}x{p.Moneda}{p.Denominacion}"));
+        var r = new Reporte($"Recicladora GRG 9250N - Dispensar en dos tiempos {resumen}");
+        try
+        {
+            var totalPedido = pedido.Sum(p => p.Cantidad);
+            if (pedido.Length == 0 || pedido.Length > Crm.Casetes.Count || pedido.Any(p => p.Cantidad < 1) || totalPedido > Crm.MaxBilletesPrueba)
+            {
+                r.Criterio($"Pedido válido: entre 1 y {Crm.Casetes.Count} renglón(es) de al menos 1 billete y como máximo {Crm.MaxBilletesPrueba} en total",
+                    false, $"renglones={pedido.Length} total={totalPedido}");
+                r.Finalizar(); return;
+            }
+
+            var renglones = new List<(CaseteConfig Cassette, int Cantidad)>();
+            foreach (var (moneda, denominacion, cantidad) in pedido)
+            {
+                var candidatos = Crm.Casetes
+                    .Where(c => c.Moneda.Equals(moneda, StringComparison.OrdinalIgnoreCase) && c.Denominacion == denominacion)
+                    .ToList();
+                if (candidatos.Count != 1)
+                {
+                    r.Criterio($"{moneda} {denominacion} corresponde a un único casete en hardware.json", false, $"coincidencias={candidatos.Count}");
+                    r.Finalizar(); return;
+                }
+                renglones.Add((candidatos[0], cantidad));
+            }
+            if (renglones.Select(x => x.Cassette.Indice).Distinct().Count() != renglones.Count)
+            {
+                r.Criterio("Cada renglón apunta a un casete distinto (no se repite la misma denominación)", false);
+                r.Finalizar(); return;
+            }
+
+            // Una llamada por moneda: primero USD (lo comprado) y después el resto (el vuelto).
+            var grupos = renglones
+                .GroupBy(x => x.Cassette.Moneda.ToUpperInvariant())
+                .OrderBy(g => g.Key == "USD" ? 0 : 1)
+                .Select(g => g.ToList())
+                .ToList();
+            Consola.Aviso($"  >> PRUEBA «DOS TIEMPOS»: {grupos.Count} llamada(s) a iDispenseEx ({string.Join(" -> ", grupos.Select(g => g[0].Cassette.Moneda))}) y un solo iOpenShutter al final.");
+            foreach (var (cassette, cantidad) in renglones)
+                Evento($"Pedido: {cantidad}x {cassette.Nombre} ({cassette.Moneda} {cassette.Denominacion}), índice SDK {cassette.Indice}");
+
+            if (!AsegurarRecicladora(r)) { r.Finalizar(); return; }
+            if (!HayBilletesParaDispensar(renglones)) { r.Finalizar(); return; }
+            var prepararEntre = grupos.Count > 1
+                && Consola.Confirmar("¿Llamar iPrepareNextTransaction entre las dos dispensas (como hace el Agente en cada DispenseAsync)?");
+
+            using var s = new NativeScope();
+            var pStatus = s.Salida<tDevReturn>();
+
+            Paso("INICIO del flujo de dispensa en dos tiempos");
+            Paso("iPrepareNextTransaction: preparar la transacción");
+            if (!CrmOk(r, "iPrepareNextTransaction", CRM9250N.iPrepareNextTransaction(_crm, pStatus), pStatus))
+            { Paso("FIN: no se pudo preparar la transacción"); r.Finalizar(); return; }
+
+            var todoBien = true;
+            var dispensadoTotal = 0;
+            for (var g = 0; g < grupos.Count; g++)
+            {
+                var grupo = grupos[g];
+                var etiqueta = string.Join(" + ", grupo.Select(x => $"{x.Cantidad}x{x.Cassette.Moneda}{x.Cassette.Denominacion}"));
+
+                if (g > 0)
+                {
+                    var previo = LeerEstadoDispositivo();
+                    Consola.Info($"        Antes de la dispensa {g + 1}: billetes en NF={previo?.byNfHasNotes} en shutter={previo?.byShutterAreaHasNotes} " +
+                                 "(siguen ahí los de la dispensa anterior)");
+                    if (prepararEntre)
+                    {
+                        Paso("iPrepareNextTransaction (entre dispensas, con billetes ya en NF)");
+                        if (!CrmOk(r, "iPrepareNextTransaction (entre dispensas)", CRM9250N.iPrepareNextTransaction(_crm, pStatus), pStatus))
+                        { todoBien = false; break; }
+                    }
+                    else Paso("Sin iPrepareNextTransaction entre dispensas (se llama a iDispenseEx directamente)");
+                }
+
+                var disp = Native.Cero<tCRM9250N_DispenseInfoEx>();
+                disp.byDispType = Crm.TipoDispensa;
+                disp.byRejectToAc = Crm.DestinoRechazoDispensa;
+                for (var i = 0; i < grupo.Count; i++)
+                    disp.asReqDispInfo[i] = new tCRM9250N_ReqDispInfo
+                    { wDenomOrCassetteInfo = (ushort)grupo[i].Cassette.Indice, iNum = grupo[i].Cantidad };
+                var pDisp = s.Entrada(disp);
+
+                Paso($"iDispenseEx {g + 1} de {grupos.Count}: dispensar {etiqueta}");
+                var ok = CrmOk(r, $"iDispenseEx {g + 1}/{grupos.Count}", CRM9250N.iDispenseEx(_crm, pDisp, pStatus), pStatus);
+                if (!ok)
+                {
+                    ImprimirResultadoTrasFalla(pDisp);
+                    Paso($"¿Dispensa {g + 1} correcta? NO -> se corta la secuencia; recuperación con reinicio (iInitEx)");
+                    todoBien = false;
+                    break;
+                }
+
+                var res = Native.Leer<tCRM9250N_DispenseInfoEx>(pDisp);
+                var dispensado = res.aiDispensedInfo.Sum();
+                var rechazado = res.aiRejectInfo.Sum();
+                dispensadoTotal += dispensado;
+                Evento($"iDispenseEx {g + 1} resultado: dispensados={dispensado} rechazados={rechazado}");
+                foreach (var (cassette, cantidad) in grupo)
+                {
+                    var idx = cassette.Indice - 1; // aiDispensedInfo/aiRejectInfo son 0-based, uno por RC1..RC16
+                    var d = idx >= 0 && idx < res.aiDispensedInfo.Length ? res.aiDispensedInfo[idx] : -1;
+                    var rj = idx >= 0 && idx < res.aiRejectInfo.Length ? res.aiRejectInfo[idx] : -1;
+                    r.Criterio($"Casete {cassette.Nombre} ({cassette.Moneda} {cassette.Denominacion}): {cantidad} pedido(s), {d} dispensado(s)",
+                        d == cantidad, $"rechazados={rj}");
+                }
+                if (rechazado > 0)
+                {
+                    Paso($"iGetNvNotesInfoEx (opcional): hubo {rechazado} rechazo(s), se consulta el detalle del NV");
+                    ImprimirMotivosRechazo();
+                }
+                if (g < grupos.Count - 1)
+                {
+                    var tras = LeerEstadoDispositivo();
+                    Consola.Info($"        Tras la dispensa {g + 1}: billetes en NF={tras?.byNfHasNotes} en shutter={tras?.byShutterAreaHasNotes} (shutter aún cerrado)");
+                }
+            }
+
+            r.Criterio($"Salieron las {grupos.Count} dispensas y el total es de {totalPedido} billete(s)", todoBien && dispensadoTotal == totalPedido,
+                $"dispensados={dispensadoTotal} de {totalPedido}");
+
+            if (todoBien)
+            {
+                Paso("iOpenShutter: se abre una sola vez para que se retire todo junto");
+                if (CrmOk(r, "iOpenShutter", CRM9250N.iOpenShutter(_crm, pStatus), pStatus))
+                    EsperarRetiroDeBilletes(r);
+                else Paso("El shutter no abrió: se pasa directo a cerrar y recoger");
+            }
+            else
+            {
+                if (!RecuperarTrasFalla(r))
+                    Paso($"No volvió a la normalidad tras {Crm.IntentosRecuperacion} reinicio(s) -> MANTENIMIENTO FUERA DE LÍNEA " +
+                         "(revisar atascos/casetes con el técnico)");
+                else if (LeerEstadoDispositivo() is { byNfHasNotes: not 0 } or { byShutterAreaHasNotes: not 0 })
+                {
+                    // Falló una dispensa posterior a la primera: los billetes de la anterior siguen en NF. Se entregan en vez de recogerlos al AC.
+                    Paso("Quedan billetes de la dispensa anterior en NF -> iOpenShutter para entregarlos");
+                    if (CrmOk(r, "iOpenShutter (entregar lo ya dispensado)", CRM9250N.iOpenShutter(_crm, pStatus), pStatus))
+                        EsperarRetiroDeBilletes(r);
+                }
+            }
+
+            CerrarYRecogerRemanentes(r);
+            Paso("FIN del flujo de dispensa en dos tiempos");
+        }
+        catch (Exception ex) { r.Criterio("Ejecución sin excepciones", false, ex.Message); }
+        r.Finalizar();
+    }
+
     // Tras una dispensa fallida: lo que el SDK haya dejado en la estructura (el PDF no dice si la rellena con error). Solo lectura.
     private static void ImprimirResultadoTrasFalla(IntPtr pDisp)
     {
@@ -470,6 +627,15 @@ public static partial class HardwareTests
             Evento($"Tras la falla: rechazados={res.aiRejectInfo.Sum()} AC1={u.iAcInOutNum[0]} AC2={u.iAcInOutNum[1]} NF={u.iNfInOutNum}");
         }
         catch (Exception ex) { Consola.Aviso($"        [Tras la falla] No se pudo leer la estructura: {ex.Message}"); }
+
+        // Detalle por billete que vio el NV (denominación reconocida, validación y motivo del rechazo). Va antes de iInitEx, que no se sabe
+        // si conserva esa lista; si la consulta falla, ImprimirMotivosRechazo lo avisa con el código lógico.
+        try
+        {
+            Consola.Info("        [Tras la falla] iGetNvNotesInfoEx: detalle de los billetes que el NV vio");
+            ImprimirMotivosRechazo();
+        }
+        catch (Exception ex) { Consola.Aviso($"        [Tras la falla] No se pudo leer el detalle del NV: {ex.Message}"); }
     }
 
     // Destino de iRetractEx que se usa SOLO durante Test_DispensarBilletesRetractoARc (null = el de hardware.json, flujo de siempre).
@@ -1156,6 +1322,11 @@ public static partial class HardwareTests
             return;
         }
 
+        // Clasificación observada en las bitácoras del 2026-12-11 (no es una tabla del SDK):
+        //  - ACEPTADO:  validación=0, destino=3 (NE).
+        //  - SOBRANTE:  validación=255, denominación reconocida, destino=2 (NF): el NE llegó a iDepositLimit y el billete volvió a la ranura sin leerse. No es un rechazo.
+        //  - RECHAZADO: denominación 0xFFFF / validación≠0,255 (p. ej. 233): el validador lo descartó.
+        int aceptados = 0, sobrantes = 0, rechazados = 0;
         Consola.Info($"        Detalle del NV por billete ({n}):");
         for (var i = 0; i < Math.Min(n, maxNotas); i++)
         {
@@ -1169,6 +1340,7 @@ public static partial class HardwareTests
                          $"validación={d.byValidation} (0=real) cara={d.byFaceWay} destino={d.sNoteGoDest.iType} " +
                          $"errInfo={Consola.Hex(o.abyInfoErrCode)} errRechazo={Consola.Hex(o.abyRejectErrCode)}");
         }
+        Consola.Info($"        Resumen del conteo: aceptados={aceptados} sobrantes por tope={sobrantes} rechazados reales={rechazados}");
     }
 
     // Destino real del depósito: iStoreMoneyEx devuelve en sInOutUnitsInfo cuántos billetes entraron a cada casete
@@ -1211,9 +1383,3 @@ public static partial class HardwareTests
             }
     }
 }
-        // Clasificación observada en las bitácoras del 2026-12-11 (no es una tabla del SDK):
-        //  - ACEPTADO:  validación=0, destino=3 (NE).
-        //  - SOBRANTE:  validación=255, denominación reconocida, destino=2 (NF): el NE llegó a iDepositLimit y el billete volvió a la ranura sin leerse. No es un rechazo.
-        //  - RECHAZADO: denominación 0xFFFF / validación≠0,255 (p. ej. 233): el validador lo descartó.
-        int aceptados = 0, sobrantes = 0, rechazados = 0;
-        Consola.Info($"        Resumen del conteo: aceptados={aceptados} sobrantes por tope={sobrantes} rechazados reales={rechazados}");
